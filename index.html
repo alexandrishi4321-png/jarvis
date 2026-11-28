@@ -2549,7 +2549,7 @@ addEventListener("unhandledrejection",function(e){bar("promise: "+String((e.reas
     ["Mail and WhatsApp", ["any new emails", "email mom saying I'll be late", "whatsapp dad saying I'm on my way", "send it", "what's on my calendar"]],
     ["My screen and studying", ["look at my screen", "fix the error on my screen", "explain this", "quiz me on this", "write python code for a snake game", "run the code"]],
     ["Camera, hologram and hands", ["open the holo desk", "close the holo desk", "show me a hologram of a heart", "scan", "body scan", "sentry mode", "make a fist to mute, thumbs up for volume, swipe to change songs"]],
-    ["Move memory between devices", ["export my memory (on the laptop)", "import my memory (on the iPad)"]],
+    ["Move memory between devices", ["set up sync (automatic, uses GitHub)", "sync now", "export my memory (on the laptop)", "import my memory (on the iPad)"]],
     ["Homework", ["attach a screenshot of your homework, then say: solve this homework", "solve the questions on my screen"]],
     ["People, memory and research", ["remember this face as Sara", "who is this", "who do you know", "forget Sara", "what did we talk about yesterday", "research the latest on electric cars", "make a report on black holes", "make a presentation on the French revolution"]],
     ["Smart home", ["turn off the living room", "dim the lights to 40 percent", "set the bedroom to blue", "fan on (your own hook phrase)", "turn off the desk lamp (needs Home Assistant, see setup-ha.bat)"]],
@@ -3143,11 +3143,11 @@ addEventListener("unhandledrejection",function(e){bar("promise: "+String((e.reas
 
   /* homework helper: only for homework pictures, organised answer in a panel */
   const HW_SYS = "You are Jarvis helping a student with homework from a picture. Read every question in the image. If the image is NOT homework or a question, describe it in two sentences and stop. Otherwise reply in markdown, in this exact organised layout, for each question (use ### Question 1, ### Question 2 ... when there are several): \n#### The question\n(one line restating it)\n#### Steps\n(numbered steps, each short, show the working)\n#### Final answer\n(the answer in one clear line, in **bold**)\n#### Tip\n(one short line that helps remember the idea)\nUse plain text maths such as x^2, sqrt(), 3/4. No LaTeX. Simple words. Be correct: double-check calculations. The very last line of your reply must be: SPOKEN: <one short sentence giving the final answer(s) to read aloud>.";
-  async function homework(att, note) {
+  async function homework(att, note, typed) {
     setState("thinking"); setChip("HOMEWORK", "busy"); $("caption").textContent = "Reading your homework…";
     try {
-      if (!att) att = await grabScreen();
-      const out = await gemText(HW_SYS, (note ? "Student's note: " + note + "\n" : "") + "Solve the homework in this image.", att);
+      if (!att && !typed) att = await grabScreen();
+      const out = await gemText(HW_SYS, typed ? "Solve this homework question: " + typed : (note ? "Student's note: " + note + "\n" : "") + "Solve the homework in this image.", att);
       const m = out.match(/\n?\s*SPOKEN:\s*(.+)\s*$/i), spoken = m ? m[1].trim() : "", body = m ? out.slice(0, m.index) : out;
       let h = md2html(body.replace(/^#### Final answer\s*\n+(.+)/gim, "#### Final answer\n$1"));
       h = h.replace(/<h3>Final answer<\/h3>\s*<p>(.*?)<\/p>/g, "<h3>Final answer</h3><p class=ans>$1</p>");
@@ -3161,6 +3161,7 @@ addEventListener("unhandledrejection",function(e){bar("promise: "+String((e.reas
     if (attachment && /^(image\/|application\/pdf)/.test(attachment.mime) && (isHw || dflt) && !/\b(hologram|holo|3d|project|shape)\b/.test(s)) return () => { const a = takeAtt(); return homework(a, dflt ? "" : text); };
     if (!attachment && /\b(homework|assignment|worksheet)\b/.test(s) && /\b(screen|on my screen)\b/.test(s) && /\b(solve|do|answer|help|check|work)\b/.test(s)) return () => homework(null, "");
     if (!attachment && /^(?:jarvis )?(?:please )?(?:solve|answer) (?:the |this )?(?:question|problem|sum)s? on (?:my )?screen$/.test(s)) return () => homework(null, "");
+    { const tm = text.trim().match(/^(?:jarvis[, ]+)?(?:please )?(?:homework|solve(?: this| the following)?(?: homework)?(?: question| problem| sum)?|help me solve)\s*[:,-]?\s+(.{6,})$/i); if (tm && !attachment && !/\bon (?:my )?screen\b/i.test(tm[1]) && (/[\d=?+*\/^]|\b(what|why|how|find|calculate|explain|prove|define|value|solve|simplify)\b/i.test(tm[1]) || tm[1].split(" ").length >= 5)) return () => homework(null, "", tm[1]); }
     return null;
   }
 
@@ -3187,8 +3188,41 @@ addEventListener("unhandledrejection",function(e){bar("promise: "+String((e.reas
     i.click(); reply("Choose the jarvis-memory.json file, sir.");
   }
   window.__jv.memMerge = memMerge;
+
+  /* automatic memory sync through a private GitHub Gist, encrypted on the device with your passphrase */
+  const b64 = (u8) => btoa(String.fromCharCode.apply(null, u8)), unb64 = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+  async function syncKey(pass) { const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]); return crypto.subtle.deriveKey({ name: "PBKDF2", salt: new TextEncoder().encode("jarvis-sync-v1"), iterations: 150000, hash: "SHA-256" }, km, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]); }
+  async function syncEnc(obj, pass) { const iv = crypto.getRandomValues(new Uint8Array(12)), ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await syncKey(pass), new TextEncoder().encode(JSON.stringify(obj)))); return b64(iv) + "." + b64(ct); }
+  async function syncDec(txt, pass) { const [a, c] = txt.trim().split("."); return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(a) }, await syncKey(pass), unb64(c)))); }
+  const GH = (path, tok, opt) => fetch("https://api.github.com" + path, Object.assign({}, opt, { headers: { Accept: "application/vnd.github+json", Authorization: "Bearer " + tok, "Content-Type": "application/json" } }));
+  let syncBusy = false;
+  async function syncNow(quiet) {
+    const tok = store.get("gisttoken"), pass = store.get("syncpass"); if (!tok || !pass) { if (!quiet) reply("Sync isn't set up yet, sir. Say: set up sync."); return false; }
+    if (syncBusy || !navigator.onLine) return false; syncBusy = true;
+    try {
+      const lr = await GH("/gists?per_page=100", tok); if (lr.status === 401) throw new Error("GitHub didn't accept the token. Make a new one and set up sync again."); if (!lr.ok) throw new Error("GitHub error " + lr.status);
+      const g = (await lr.json()).find((x) => x.description === "jarvis-sync"); let merged = 0;
+      if (g) { const gr = await GH("/gists/" + g.id, tok), gj = await gr.json(), f = gj.files && gj.files["jarvis-sync.txt"]; if (f && f.content) { let o; try { o = await syncDec(f.content, pass); } catch (e) { throw new Error("The sync passphrase doesn't match the other device."); } if (o && o.data) merged = memMerge(o.data); } }
+      const out = { jarvis: 1, saved: new Date().toISOString(), data: {} }; SYNC_KEYS.forEach((k) => { const v = store.get(k); if (v != null && v !== "") out.data[k] = v; });
+      const body = JSON.stringify(g ? { files: { "jarvis-sync.txt": { content: await syncEnc(out, pass) } } } : { description: "jarvis-sync", public: false, files: { "jarvis-sync.txt": { content: await syncEnc(out, pass) } } });
+      const pr = await GH(g ? "/gists/" + g.id : "/gists", tok, { method: g ? "PATCH" : "POST", body }); if (!pr.ok) throw new Error("Couldn't save to GitHub (" + pr.status + ").");
+      store.set("synctime", String(Date.now())); if (!quiet) reply("Synced, sir. " + (merged ? merged + " new things came from your other device." : "Everything matches your other devices.")); else if (merged) log("sys", "Synced: " + merged + " new memories from another device.");
+      return true;
+    } catch (e) { if (!quiet) reply((e && e.message) || "Sync failed."); else log("sys", "Sync skipped: " + ((e && e.message) || "error")); return false; } finally { syncBusy = false; }
+  }
+  function syncSetup() {
+    let p = document.getElementById("syncPanel");
+    if (!p) { p = document.createElement("div"); p.id = "syncPanel"; p.style.cssText = "position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(440px,92vw);z-index:31;background:#06121c;border:1px solid var(--acc2,#4fd8ff);border-radius:12px;padding:16px;color:#dff6ff;font:14px sans-serif;box-shadow:0 0 40px rgba(0,0,0,.7)";
+      p.innerHTML = '<b>Memory sync</b><p style="margin:8px 0;font-size:12.5px;line-height:1.5">1) On github.com open Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token. Tick only <b>gist</b>. Paste it below.<br>2) Choose a passphrase. Use the <b>same token and passphrase</b> on every device. Your memory is encrypted with the passphrase before it leaves the device.</p><input id="syTok" type="password" placeholder="GitHub token" autocomplete="off" style="width:100%;padding:9px;margin:4px 0;border-radius:8px;border:1px solid #4fd8ff;background:#0b1c29;color:#fff;box-sizing:border-box"><input id="syPass" type="password" placeholder="Passphrase" autocomplete="off" style="width:100%;padding:9px;margin:4px 0;border-radius:8px;border:1px solid #4fd8ff;background:#0b1c29;color:#fff;box-sizing:border-box"><div style="display:flex;gap:8px;margin-top:8px"><button type="button" class="icon" id="sySave" style="flex:1">SAVE &amp; SYNC</button><button type="button" class="icon" id="syOff">TURN OFF</button><button type="button" class="icon" id="syX">✕</button></div>'; document.body.appendChild(p);
+      $("syX").onclick = () => { p.style.display = "none"; };
+      $("syOff").onclick = () => { store.set("gisttoken", ""); store.set("syncpass", ""); p.style.display = "none"; reply("Sync is off on this device, sir."); };
+      $("sySave").onclick = async () => { const t = $("syTok").value.trim(), w = $("syPass").value; if (!t || w.length < 4) return; store.set("gisttoken", t); store.set("syncpass", w); $("syTok").value = $("syPass").value = ""; p.style.display = "none"; await syncNow(false); }; }
+    p.style.display = "block";
+  }
+  setTimeout(() => { syncNow(true); }, 8000); setInterval(() => { syncNow(true); }, 5 * 60000);
+  addEventListener("pagehide", () => {});
   function plusIntent(text) {
-    { const q = text.toLowerCase().replace(/[.,!?']/g, "").trim(); if (/^(?:jarvis )?(?:please )?(?:export|back ?up|save|download) (?:my |your |all )?(?:memory|memories)(?: to a file)?$/.test(q)) return () => memExport(); if (/^(?:jarvis )?(?:please )?(?:import|restore|load|sync|upload) (?:my |your |the )?(?:memory|memories)(?: from a file)?$/.test(q)) return () => memImport(); }
+    { const q = text.toLowerCase().replace(/[.,!?']/g, "").trim(); if (/^(?:jarvis )?(?:please )?(?:set ?up|turn on|enable|open|change) (?:the |my )?(?:memory )?sync(?: settings)?$/.test(q)) return () => syncSetup(); if (/^(?:jarvis )?(?:please )?(?:sync|sync now|sync my memory|sync everything)$/.test(q)) return () => syncNow(false); if (/^(?:jarvis )?(?:please )?(?:export|back ?up|save|download) (?:my |your |all )?(?:memory|memories)(?: to a file)?$/.test(q)) return () => memExport(); if (/^(?:jarvis )?(?:please )?(?:import|restore|load|sync|upload) (?:my |your |the )?(?:memory|memories)(?: from a file)?$/.test(q)) return () => memImport(); }
     { const hw = hwIntent(text); if (hw) return hw; }
     const s = text.trim().toLowerCase().replace(/[.,!?]/g, "").replace(/['’]/g, "").replace(/\s+/g, " "), J = "^(?:jarvis )?(?:please )?"; let m;
     if ((m = s.match(new RegExp(J + "(?:remember|learn|save) (?:this face|my face|this person|him|her) as (?:my )?(.{2,30})$"))) || (camStream && (m = s.match(new RegExp(J + "this is (?:my )?([a-z]{2,15}(?: [a-z]{2,15})?)$"))))) { const n = m[1].replace(/^(friend|sister|brother|mom|dad|mother|father)\s+/, "$1 ").trim(); if (/^(me|rocky|owner)$/.test(n) || /\b(just|going|not|so|the|a)\b/.test(n.split(" ")[0])) return null; return () => learnFace(n); }
@@ -3445,7 +3479,7 @@ addEventListener("unhandledrejection",function(e){bar("promise: "+String((e.reas
   function remotePushState() { pcCall("/remote/state", { state: (STATES[state] && STATES[state].label) || state, locked: faceLocked ? "1" : "0", theme: (THEMES[store.get("theme")] || {}).name || "", holo: holo.shape ? holo.name : "" }).catch(() => {}); }
   async function remoteStart() {
     try { const r = await pcCall("/remote/start", {}); if (!r.ok) throw new Error(r.error || "failed"); const url = "http://" + r.ip + ":" + r.port;
-      $("rUrl").textContent = url; $("rCode").textContent = r.code; remoteOn = true; remoteClients = 0; remoteIdle = -1;
+      $("rUrl").textContent = url + (r.ts ? "   ·   from anywhere: http://" + r.ts + ":" + r.port : "   ·   (install Tailscale to use it away from home)"); $("rCode").textContent = r.code; remoteOn = true; remoteClients = 0; remoteIdle = -1;
       try { await loadQr(); const q = qrcode(0, "M"); q.addData(url + "/#" + r.code); q.make(); $("rQr").src = q.createDataURL(4, 2); $("rQr").style.display = ""; } catch (e) { $("rQr").style.display = "none"; }
       clearInterval(remoteT); clearInterval(remoteStateT); remoteT = setInterval(remotePoll, 1000); remoteStateT = setInterval(remotePushState, 3000); remotePushState(); pushHolo(); log("sys", "Phone remote ON. Open " + url + " and enter the code.");
     } catch (e) { $("rStat").textContent = /Failed to fetch|NetworkError/.test(String(e.message)) ? "Can't reach the PC helper. Start Jarvis with start-jarvis.bat." : "Couldn't start: " + e.message; return; }
